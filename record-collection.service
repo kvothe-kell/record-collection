@@ -1,0 +1,27 @@
+[Unit]
+Description=Record Collection
+After=network.target
+
+[Service]
+Type=exec
+User=vinyl
+Group=vinyl
+WorkingDirectory=/opt/record-collection
+
+EnvironmentFile=/etc/record-collection.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+ExecStart=/opt/record-collection/venv/bin/gunicorn --config /opt/record-collection/gunicorn.conf.py server:app
+
+Restart=on-failure
+RestartSec=5
+
+UMask=0027
+NoNewPrivileges=true
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
