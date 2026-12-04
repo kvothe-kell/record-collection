@@ -1,5 +1,5 @@
 /* global listeningEvents, records, makeDiv, joinParts, createCoverElement, 
-makeSummaryCard, resolveListeningEventOnServer, loadListeningEvents, showMessage,
+makeSummaryCard, resolveListeningEventOnServer, apiFetch, JSON_HEADERS, loadListeningEvents, showMessage,
 listenerServerTime, listenerState, formatPrice, loadRecordTracklist */
 /* exported renderListeningHistory, renderRecentlyDetected, renderListeningSummary,
 renderPlaybackStatus, getPlaybackStatus, refreshListeningTile */
@@ -7,8 +7,10 @@ renderPlaybackStatus, getPlaybackStatus, refreshListeningTile */
 const listeningHistoryArea = document.getElementById("listening-history");
 const recentlyDetectedArea = document.getElementById("recently-detected");
 const listeningSummaryArea = document.getElementById("listening-summary");
+const listeningEventsUrl = "/api/listening/events";
+let savingHistory = false;
 
-function formatListeningTimestamp(value) {
+function formatListeningTimestamp(value, includeTime = false) {
     const date = new Date(value);
 
     if (Number.isNaN(date.getTime())) {
@@ -19,9 +21,7 @@ function formatListeningTimestamp(value) {
         month: "short",
         day: "numeric",
         year: "numeric",
-        // hour: "numeric",
-        // minute: "2-digit",
-        // timeZoneName: "short"
+        ...(includeTime ? { hour: "numeric", minute: "2-digit" } : {})
     });
 }
 
@@ -66,7 +66,31 @@ function renderPlaybackStatus(stateloaded) {
     statusArea.textContent = getPlaybackStatus(stateloaded);
 }
 
-function createListeningMatchForm(event) {
+async function updateListeningHistory(save, successMessage) {
+    if (savingHistory) {
+        return;
+    }
+    savingHistory = true;
+    listeningHistoryArea.inert = true;
+    try {
+        await save();
+        if (!await loadListeningEvents()) {
+            showMessage("Change saved. Refresh the page to load updated history.");
+            return;
+        }
+        renderRecentlyDetected();
+        renderListeningSummary();
+        renderListeningHistory();
+        showMessage(successMessage, "success");
+    } catch (error) {
+        showMessage("Couldn't update listening history. " + error.message);
+    } finally {
+        listeningHistoryArea.inert = false;
+        savingHistory = false;
+    }
+}
+
+function createListeningMatchForm(event, edit = false) {
     const form = document.createElement("form");
     form.className = "listening-match-form";
 
@@ -92,6 +116,7 @@ function createListeningMatchForm(event) {
     for (const record of ownedRecords) {
         const option = document.createElement("option");
         option.value = record.id;
+        option.selected = edit && record.id === event.recordId;
         option.textContent = record.artist + " — " + record.album
             + " (record #" + record.id + ")";
         select.appendChild(option);
@@ -102,11 +127,22 @@ function createListeningMatchForm(event) {
 
     const button = document.createElement("button");
     button.type = "submit";
-    button.textContent = "Save match";
+    button.textContent = edit ? "Save record" : "Save match";
     form.appendChild(button);
 
     form.addEventListener("submit", async function (submitEvent) {
         submitEvent.preventDefault();
+        if (edit) {
+            await updateListeningHistory(
+                () => apiFetch(listeningEventsUrl + "/" + event.id, {
+                    method: "PATCH",
+                    headers: JSON_HEADERS,
+                    body: JSON.stringify({ recordId: Number(select.value) })
+                }),
+                "Listening entry updated."
+            );
+            return;
+        }
         select.disabled = true;
         button.disabled = true;
         button.textContent = "Saving...";
@@ -169,14 +205,14 @@ function createListeningEventElement(event) {
     body.appendChild(
         makeDiv(
             "listening-time",
-            "Session Started: " + formatListeningTimestamp(event.playedAt)
+            "Session Started: " + formatListeningTimestamp(event.playedAt, true)
         )
     );
 
     body.appendChild(
         makeDiv(
             "listening-time",
-            "Last Played: " + formatListeningTimestamp(event.lastSeenAt)
+            "Last Played: " + formatListeningTimestamp(event.lastSeenAt, true)
         )
     );
 
@@ -186,6 +222,37 @@ function createListeningEventElement(event) {
     ) {
         body.appendChild(createListeningMatchForm(event));
     }
+
+    const actions = makeDiv("listening-history-actions");
+    if (record && event.matchStatus === "matched") {
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = "Change record";
+        details.append(summary, createListeningMatchForm(event, true));
+        body.appendChild(details);
+
+        const label = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.value = event.id;
+        checkbox.dataset.recordId = record.id;
+        label.append(checkbox, " Select for merge");
+        actions.appendChild(label);
+    }
+
+    const deleteButton = document.createElement("button");
+    deleteButton.type = "button";
+    deleteButton.textContent = "Delete";
+    deleteButton.addEventListener("click", function () {
+        if (window.confirm("Delete this listening entry for " + artist + " - " + album + "?")) {
+            updateListeningHistory(
+                () => apiFetch(listeningEventsUrl + "/" + event.id, { method: "DELETE" }),
+                "Listening entry deleted."
+            );
+        }
+    });
+    actions.appendChild(deleteButton);
+    body.appendChild(actions);
 
     return item;
 }
@@ -200,11 +267,44 @@ function renderListeningHistory() {
         return;
     }
 
+    const mergeButton = document.createElement("button");
+    mergeButton.type = "button";
+    mergeButton.className = "listening-merge-button";
+    mergeButton.textContent = "Merge selected";
+    mergeButton.disabled = true;
+    listeningHistoryArea.appendChild(mergeButton);
+
     for (const event of listeningEvents) {
         listeningHistoryArea.appendChild(
             createListeningEventElement(event)
         );
     }
+
+    const checkboxes = [...listeningHistoryArea.querySelectorAll("input[data-record-id]")];
+    for (const checkbox of checkboxes) {
+        checkbox.addEventListener("change", function () {
+            const selected = checkboxes.filter(input => input.checked);
+            for (const input of checkboxes) {
+                input.disabled = selected.length > 0
+                    && input.dataset.recordId !== selected[0].dataset.recordId;
+            }
+            mergeButton.disabled = selected.length < 2;
+        });
+    }
+
+    mergeButton.addEventListener("click", function () {
+        const eventIds = checkboxes.filter(input => input.checked).map(input => Number(input.value));
+        if (window.confirm("Merge these " + eventIds.length + " entries into one session?")) {
+            updateListeningHistory(
+                () => apiFetch(listeningEventsUrl + "/merge", {
+                    method: "POST",
+                    headers: JSON_HEADERS,
+                    body: JSON.stringify({ eventIds })
+                }),
+                "Listening entries merged."
+            );
+        }
+    });
 }
 
 function createMyCopyDetails(record) {

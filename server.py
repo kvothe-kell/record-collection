@@ -594,6 +594,93 @@ def get_listening_events():
     return jsonify(events)
 
 
+@app.route("/api/listening/events/<int:event_id>", methods=["PATCH", "DELETE"])
+def edit_listening_event(event_id):
+    if not 0 < event_id < 2**63:
+        return jsonify({"error": "Listening event not found"}), 404
+
+    if request.method == "PATCH":
+        payload = request.get_json(silent=True)
+        record_id = payload.get("recordId") if isinstance(payload, dict) else None
+        if type(record_id) is not int or not 0 < record_id < 2**63:
+            return jsonify({"error": "recordId must be a positive SQLite integer"}), 400
+
+    db = get_db()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        event = db.execute(
+            "SELECT matchStatus FROM listening_events WHERE id = ?", (event_id,)
+        ).fetchone()
+        if event is None:
+            return jsonify({"error": "Listening event not found"}), 404
+
+        if request.method == "DELETE":
+            db.execute("DELETE FROM listening_recognitions WHERE eventId = ?", (event_id,))
+            db.execute("DELETE FROM listening_events WHERE id = ?", (event_id,))
+            return jsonify({"deleted": event_id})
+
+        if event["matchStatus"] != "matched":
+            return jsonify({"error": "Resolve this entry before changing its record"}), 409
+        record = db.execute(
+            "SELECT id FROM records WHERE id = ? AND status != 'want'", (record_id,)
+        ).fetchone()
+        if record is None:
+            return jsonify({"error": "Owned record not found"}), 404
+
+        db.execute(
+            "UPDATE listening_events SET recordId = ? WHERE id = ?", (record_id, event_id)
+        )
+    return jsonify({"id": event_id, "recordId": record_id})
+
+
+@app.route("/api/listening/events/merge", methods=["POST"])
+def merge_listening_events():
+    payload = request.get_json(silent=True)
+    ids = payload.get("eventIds") if isinstance(payload, dict) else None
+    if (
+        not isinstance(ids, list)
+        or len(ids) < 2
+        or any(type(event_id) is not int or not 0 < event_id < 2**63 for event_id in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        return jsonify({"error": "Select at least two distinct listening entries"}), 400
+
+    placeholders = ", ".join("?" for _ in ids)
+    db = get_db()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        events = db.execute(
+            f"SELECT * FROM listening_events WHERE id IN ({placeholders})", ids
+        ).fetchall()
+        if len(events) != len(ids):
+            return jsonify({"error": "One or more listening entries no longer exist"}), 404
+        record_id = events[0]["recordId"]
+        if record_id is None or any(
+            event["recordId"] != record_id or event["matchStatus"] != "matched"
+            for event in events
+        ):
+            return jsonify({"error": "Select matched entries for the same record"}), 409
+
+        first = min(
+            events, key=lambda event: (parse_listening_timestamp(event["playedAt"]), event["id"])
+        )
+        last_seen = max(parse_listening_timestamp(event["lastSeenAt"]) for event in events)
+        db.execute(
+            "UPDATE listening_events SET lastSeenAt = ? WHERE id = ?",
+            (last_seen.isoformat(), first["id"]),
+        )
+        db.execute(
+            f"""UPDATE listening_recognitions SET eventId = ?
+                WHERE eventId IN ({placeholders}) AND eventId != ?""",
+            (first["id"], *ids, first["id"]),
+        )
+        db.execute(
+            f"DELETE FROM listening_events WHERE id IN ({placeholders}) AND id != ?",
+            (*ids, first["id"]),
+        )
+    return jsonify({"id": first["id"], "mergedCount": len(ids)})
+
+
 @app.route("/api/listening/events/<int:event_id>/resolve", methods=["POST"])
 def resolve_listening_event(event_id):
     payload = request.get_json(silent=True)

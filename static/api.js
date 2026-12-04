@@ -1,4 +1,4 @@
-/* exported apiFetch, createRecordOnServer, updateRecordOnServer,resolveListeningEventOnServer,
+/* exported apiFetch, JSON_HEADERS, createRecordOnServer, updateRecordOnServer,resolveListeningEventOnServer,
 deleteRecordOnServer, replaceAllOnServer, createListeningEventOnServer, loadRecordTracklist */
 /* ============================================
    API CALLS
